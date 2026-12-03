@@ -28,7 +28,11 @@ from apps.tenancy.permissions import SameTenantPermission, ErpResourcePermission
 
 from apps.tenancy.mixins import BranchScopedMixin
 
-from apps.tenancy.branch_scope import apply_branch_scope, default_branch_for_create, assert_object_branch_allowed
+from apps.tenancy.branch_scope import (
+    apply_branch_scope,
+    default_branch_for_create,
+    assert_object_branch_allowed,
+)
 
 from apps.projects.access_mixins import (
     SubtaskAccessQuerysetMixin,
@@ -265,13 +269,18 @@ class TaskListAPIView(BranchScopedMixin, generics.ListCreateAPIView):
         return qs
     def perform_create(self, serializer):
         try:
+            from rest_framework.exceptions import PermissionDenied as DRFPermissionDenied
             kwargs = {'company': self.request.user.company}
-            branch = default_branch_for_create(self.request)
             project = serializer.validated_data.get('project')
+            branch = default_branch_for_create(self.request)
+            if branch is None and project is not None and getattr(project, 'branch_id', None):
+                branch = project.branch
+            if getattr(self.request, 'branch_filtering_enabled', False) and branch is None:
+                raise DRFPermissionDenied(
+                    'Select an organisation unit before creating records.'
+                )
             if branch is not None:
                 kwargs['branch'] = branch
-            elif project is not None and getattr(project, 'branch_id', None):
-                kwargs['branch'] = project.branch
             kwargs['created_by'] = self.request.user
             kwargs['last_updated_by'] = self.request.user
             task = serializer.save(**kwargs)
@@ -1236,10 +1245,14 @@ class SubtaskListAPIView(BranchScopedMixin, generics.ListCreateAPIView):
                 _require_task_modify(self.request.user, task)
             kwargs = {'company': self.request.user.company}
             branch = default_branch_for_create(self.request)
+            if branch is None and task is not None and getattr(task, 'branch_id', None):
+                branch = task.branch
+            if getattr(self.request, 'branch_filtering_enabled', False) and branch is None:
+                raise PermissionDenied(
+                    'Select an organisation unit before creating records.'
+                )
             if branch is not None:
                 kwargs['branch'] = branch
-            elif task is not None and getattr(task, 'branch_id', None):
-                kwargs['branch'] = task.branch
             kwargs['created_by'] = self.request.user
             kwargs['last_updated_by'] = self.request.user
             serializer.save(**kwargs)

@@ -27,7 +27,7 @@ from rest_framework.response import Response
 
 from apps.activity_log.models import AuditEntry
 from apps.projects.selectors import scope_follow_ups_to_user
-from apps.tenancy.branch_scope import apply_branch_scope, default_branch_for_create
+from apps.tenancy.branch_scope import apply_branch_scope, default_branch_for_create, require_branch_for_create
 from zitrflow_backend.csv_params import apply_id_in_filter, apply_text_multi_filter
 from apps.tenancy.mixins import BranchScopedMixin
 from apps.tenancy.permissions import ErpResourcePermission
@@ -141,7 +141,7 @@ class FollowUpListAPIView(BranchScopedMixin, generics.ListCreateAPIView):
         try:
             user = self.request.user
             kwargs = {'company': user.company, 'created_by': user, 'last_modified_by': user, 'status': FollowUpStatus.PENDING}
-            branch = default_branch_for_create(self.request)
+            branch = require_branch_for_create(self.request)
             if branch is not None:
                 kwargs['branch'] = branch
             fu = serializer.save(**kwargs)

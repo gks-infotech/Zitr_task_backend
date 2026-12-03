@@ -126,12 +126,17 @@ class ReviewListAPIView(BranchScopedMixin, generics.ListCreateAPIView):
         try:
             user = self.request.user
             kwargs = {'company': user.company, 'review_requested_by': user, 'review_requested_date': timezone.now(), 'status': ReviewStatus.PENDING}
-            branch = default_branch_for_create(self.request)
             task = serializer.validated_data.get('task')
+            branch = default_branch_for_create(self.request)
+            if branch is None and task is not None and getattr(task, 'branch_id', None):
+                branch = task.branch
+            if getattr(self.request, 'branch_filtering_enabled', False) and branch is None:
+                from rest_framework.exceptions import PermissionDenied as DRFPermissionDenied
+                raise DRFPermissionDenied(
+                    'Select an organisation unit before creating records.'
+                )
             if branch is not None:
                 kwargs['branch'] = branch
-            elif task is not None and getattr(task, 'branch_id', None):
-                kwargs['branch'] = task.branch
             review = serializer.save(**kwargs)
             self._log('created', review, after_val={'status': review.status, 'round_number': review.round_number, 'work_item': self._work_item_name(review)})
         except Exception as e:

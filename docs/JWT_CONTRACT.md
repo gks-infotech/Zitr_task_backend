@@ -1,6 +1,15 @@
-﻿# Central Auth JWT Contract (Zitrflow module)
+﻿# Central Auth JWT Contract (Zitr Task module)
 
-Shared between the central User/Auth service and Zitrflow.
+Shared between the central User/Auth (SSO portal) service and Zitr Task.
+
+## Databases
+
+| System | Database | Isolation |
+|--------|----------|-----------|
+| SSO portal | Own Postgres DB | django-tenants: public = onboarding/config; per-org schema = portal users/org data |
+| Zitr Task | Own standalone Postgres DB | django-tenants: public = `tenants.Client` / Domain registry; per-org schema = Zitr Task users + product data |
+
+Zitr Task **does not** share a database with the SSO portal. User details in Zitr Task are **mirrors** synced from the portal (JWT upsert + `sync-provision-user`).
 
 ## Shared secret
 
@@ -11,12 +20,12 @@ Shared between the central User/Auth service and Zitrflow.
 
 | Claim | Type | Description |
 |-------|------|-------------|
-| `user_id` | UUID string | Central user id (also local `users.User.id`) |
+| `user_id` | UUID string | Central user id (also local `users.User.id` inside the company schema) |
 | `email` | string | User email |
-| `tenant_id` | UUID/string | Central company/tenant id â†’ `Company.external_tenant_id` |
-| `role_id` | UUID string | Tenant Settings â†’ User hierarchy level id (`UserHierarchyLevel`) |
-| `role_slug` | string | Derived from level name (`admin`, `manager` for Team Lead, `employee`, ...) |
-| `role_name` | string | Level display name (e.g. Admin, Team Lead, Employee) |
+| `tenant_id` | UUID/string | Portal tenant id → `tenants.Client.external_tenant_id` |
+| `role_id` | UUID string | Tenant Settings → User hierarchy level id |
+| `role_slug` | string | Derived from level name (`admin`, `manager`, `employee`, ...) |
+| `role_name` | string | Level display name |
 | `exp` | int | Expiry (unix) |
 | `token_type` | string | Prefer `access` |
 
@@ -25,50 +34,62 @@ Shared between the central User/Auth service and Zitrflow.
 | Claim | Description |
 |-------|-------------|
 | `name` / `first_name` / `last_name` | Display name for local mirror |
-| `tenant_name` | Company display name (lazy provision) |
-| `permission_codes` | **Central/portal codes only** — not Zitrflow module matrix |
+| `tenant_name` | Company display name |
+| `schema_name` | Portal schema name — mirrored as Zitr Task `Client.schema_name` when provisioning |
+| `permission_codes` | Central/portal codes only — not Zitr Task module matrix |
 | `branch_ids` | UUID list of User-service Branch ids the user may access |
 | `default_branch_id` | Preferred branch UUID (or null) |
-| `access_scope` | `all` = company-wide (no branch filter); `branch` = restrict to `branch_ids` |
+| `access_scope` | `all` = company-wide; `branch` = restrict to `branch_ids` |
+| `is_active` | Mirror active flag into local user |
+
+## Schema activation (Zitr Task)
+
+1. Request hits Zitr Task API (connection starts on **public**).
+2. `ERPJWTAuthentication` reads `tenant_id` / `schema_name`.
+3. Looks up public `tenants.Client` by `external_tenant_id`.
+4. `connection.set_tenant(client)` → all ORM queries run in that company schema.
+5. Upserts in-schema `Company` profile + `User` mirror from JWT claims.
+
+Optional client header: `X-Tenant-Schema` (or `X-Tenant-Host` → Domain row).
 
 ## Branch scoping (Zitr Task)
 
-- Zitr Task mirrors User-service branches as `tenancy.Branch` rows keyed by `external_id`.
+- Zitr Task mirrors User-service branches as `tenancy.Branch` rows keyed by `external_id` **inside the company schema**.
 - Client sends active selection as header `X-Branch-Id` (Zitr Task Branch UUID).
-- Head Office / Zonal Office / Branch units each hold **isolated** data; selecting a unit shows only records tagged to that exact unit (no roll-up to children or siblings).
-- When `access_scope=all` and multiple branches are enabled, the user can switch between all org units synced from the User service.
-- When `access_scope=branch`, Zitr Task filters by the active unit from `X-Branch-Id`.
-- JWT may include `multiple_branches_enabled` and `org_units` so Zitr Task can mirror hierarchy without an HTTP sync.
-
-## What is NOT in the JWT
-
-Zitrflow roleâ†’permission mappings are **not** embedded. Zitrflow loads them from its own `RolePermission` table using `role_id` (preferred) or `role_slug`.
+- Head Office / Zonal Office / Branch units each hold **isolated** data within the schema.
 
 ## Auth modes
 
 | `ERP_AUTH_MODE` | Login | JWT source |
 |-----------------|-------|------------|
-| `integrated` | Disabled in Zitrflow; portal issues JWT | Central User service |
-| `standalone` | Local `/api/v1/auth/login/` | Zitrflow SimpleJWT (synthetic `role_id` from company + role slug) |
+| `integrated` | Disabled in Zitr Task; portal issues JWT | Central User service |
+| `standalone` | Local `/api/v1/auth/login/` against `STANDALONE_SCHEMA_NAME` | Zitr Task SimpleJWT |
 
 ## Tenant ID mapping
 
-| User service | Zitrflow |
-|--------------|----------|
-| `tenants.Tenant.id` (int, schema-per-tenant) as JWT `tenant_id` string | `Company.external_tenant_id` |
-| PostgreSQL schema + subdomain (`acme.localhost`) | Single shared DB, company row isolation |
-| Tenant `Role.id` UUID as JWT `role_id` | `RolePermission.central_role_id` |
+| User service (SSO portal) | Zitr Task |
+|---------------------------|-----------|
+| `tenants.Tenant.id` as JWT `tenant_id` | `tenants.Client.external_tenant_id` (public) |
+| Portal PostgreSQL `schema_name` | Zitr Task `Client.schema_name` (same logical name, **different DB**) |
+| Portal users in org schema | Zitr Task `users.User` mirrors in matching company schema |
 
-- `GET {CENTRAL_AUTH_URL}/api/v1/internal/companies/{tenant_id}/roles/`  
-  Header: `X-ERP-Internal-Key`  
-  Response: `[{ "id", "name", "slug", "is_system", "is_active" }]`
+## Provisioning (S2S)
 
-- Existing: `POST /api/v1/internal/erp/provision-company/` on Zitrflow (called by central)
-- User status: `POST /api/v1/internal/erp/sync-user-status/` on Zitrflow (called by central on activate/deactivate)
-- User provision: `POST /api/v1/internal/erp/sync-provision-user/` on Zitrflow (called by central on user create/update with Zitr Task access)
-  - Body: `{ "user_id": "<uuid>", "is_active": false }`
-  - Header: `X-ERP-Internal-Key`
-  - Sets local `User.is_active`; inactive users are rejected by `ERPJWTAuthentication`
+Header: `X-ERP-Internal-Key`
+
+| Endpoint | Purpose |
+|----------|---------|
+| `POST /api/v1/internal/erp/provision-company/` | Create `Client` + PostgreSQL schema + migrate + in-schema Company/RBAC |
+| `POST /api/v1/internal/erp/sync-company-modules/` | Sync enabled modules / deactivate product |
+| `POST /api/v1/internal/erp/sync-provision-user/` | Upsert user mirror **inside** company schema from portal payload |
+| `POST /api/v1/internal/erp/sync-user-status/` | Activate/deactivate user in company schema |
+| `POST /api/v1/internal/erp/delete-company/` | Drop company schema + delete Client |
+
+Bootstrap (local / standalone):
+
+```bash
+python manage.py bootstrap_schema_tenancy --schema club --name "Local Club"
+```
 
 ### SSO logout (browser)
 

@@ -19,10 +19,26 @@ ALLOWED_HOSTS = ['*']
 # Keep window.opener so portal â†’ Zitr Task postMessage SSO still works.
 SECURE_CROSS_ORIGIN_OPENER_POLICY = 'same-origin-allow-popups'
 
-# When integrated, User service owns login; Zitr Task validates the same JWT secret.
-# Set SECRET_KEY to the exact same value as user_backend SECRET_KEY.
+# ---------------------------------------------------------------------------
+# Auth entry modes (schema tenancy is always on; this only controls HOW users enter)
+#
+# ERP_AUTH_MODE=standalone  → local /auth/login against STANDALONE_SCHEMA_NAME
+# ERP_AUTH_MODE=integrated  → SSO portal JWT only (ERPJWTAuthentication)
+#
+# Flip to SSO-only later without schema rework:
+#   ERP_AUTH_MODE=integrated
+#   ALLOW_STANDALONE_LOGIN=false   (default when integrated)
+# ---------------------------------------------------------------------------
 ERP_AUTH_MODE = env('ERP_AUTH_MODE', default='standalone')  # integrated | standalone
 ERP_INTEGRATED = ERP_AUTH_MODE == 'integrated'
+# Explicit gate for local login/register/password-reset routes.
+# Default: allowed in standalone, blocked in integrated (SSO portal).
+ALLOW_STANDALONE_LOGIN = env.bool(
+    'ALLOW_STANDALONE_LOGIN',
+    default=not ERP_INTEGRATED,
+)
+# When True (and integrated), reject any non-SSO auth path even if misconfigured.
+SSO_ENFORCE_ONLY = env.bool('SSO_ENFORCE_ONLY', default=ERP_INTEGRATED)
 ERP_INTERNAL_KEY = env('ERP_INTERNAL_KEY', default=SECRET_KEY)
 # Central User/Auth service base URL (roles + module entitlements)
 CENTRAL_AUTH_URL = env('CENTRAL_AUTH_URL', default='')
@@ -31,22 +47,43 @@ CENTRAL_AUTH_INTERNAL_URL = env('CENTRAL_AUTH_INTERNAL_URL', default='')
 # Host header for unix-socket / loopback calls to User service (public schema domain)
 CENTRAL_AUTH_INTERNAL_HOST = env('CENTRAL_AUTH_INTERNAL_HOST', default='')
 ROLE_PERMISSION_CACHE_TTL = env.int('ROLE_PERMISSION_CACHE_TTL', default=60)
+# Root domain used when creating Domain rows (e.g. acme.localhost)
+PUBLIC_TENANT_DOMAIN = env('PUBLIC_TENANT_DOMAIN', default='localhost')
+# Standalone local schema name (dev/test until SSO portal is connected)
+STANDALONE_SCHEMA_NAME = env('STANDALONE_SCHEMA_NAME', default='club')
+# Schema multi-tenancy is always enabled in this codebase (django-tenants).
+SCHEMA_TENANCY_ENABLED = True
 
-INSTALLED_APPS = [
-    'django.contrib.admin',
-    'django.contrib.auth',
+# ---------------------------------------------------------------------------
+# django-tenants — public registry vs per-company schemas
+# SSO portal uses its own DB; this DB is Zitr Task only, also schema-based.
+# ---------------------------------------------------------------------------
+SHARED_APPS = [
+    'django_tenants',
+    'apps.tenants',
     'django.contrib.contenttypes',
+    'django.contrib.auth',
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
-    # Third-party
+    'django.contrib.admin',
     'rest_framework',
     'rest_framework_simplejwt',
     'rest_framework_simplejwt.token_blacklist',
     'corsheaders',
     'django_filters',
     'drf_yasg',
-    # Internal apps
+]
+
+TENANT_APPS = [
+    'django.contrib.contenttypes',
+    'django.contrib.auth',
+    'django.contrib.sessions',
+    'django.contrib.messages',
+    'django.contrib.staticfiles',
+    'django.contrib.admin',
+    'rest_framework_simplejwt.token_blacklist',
+    # Company profile + org units + all product data live in the company schema
     'apps.tenancy',
     'apps.users',
     'apps.rbac',
@@ -65,13 +102,28 @@ INSTALLED_APPS = [
     'apps.ai_assistant',
 ]
 
+INSTALLED_APPS = list(SHARED_APPS) + [
+    app for app in TENANT_APPS if app not in SHARED_APPS
+]
+
 try:
     import django_celery_beat  # noqa: F401
-    INSTALLED_APPS.append('django_celery_beat')
+    if 'django_celery_beat' not in INSTALLED_APPS:
+        SHARED_APPS.append('django_celery_beat')
+        INSTALLED_APPS.append('django_celery_beat')
 except ImportError:
     pass
 
+TENANT_MODEL = 'tenants.Client'
+TENANT_DOMAIN_MODEL = 'tenants.Domain'
+PUBLIC_SCHEMA_NAME = 'public'
+SHOW_PUBLIC_IF_NO_TENANT_FOUND = True
+# Database router required by django-tenants
+DATABASE_ROUTERS = ('django_tenants.routers.TenantSyncRouter',)
+
 MIDDLEWARE = [
+    # Schema activation must run before auth / company context
+    'apps.tenants.middleware.CombinedTenantMiddleware',
     'corsheaders.middleware.CorsMiddleware',
     'django.middleware.security.SecurityMiddleware',
     'whitenoise.middleware.WhiteNoiseMiddleware',
@@ -81,8 +133,6 @@ MIDDLEWARE = [
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
-    # Custom tenant middleware
-    'apps.tenancy.middleware.TenantMiddleware',
 ]
 
 ROOT_URLCONF = 'zitrflow_backend.urls'
@@ -105,10 +155,10 @@ TEMPLATES = [
 
 WSGI_APPLICATION = 'zitrflow_backend.wsgi.application'
 
-# Database
+# Database (django-tenants PostgreSQL backend — schema-per-company)
 DATABASES = {
     'default': {
-        'ENGINE': 'django.db.backends.postgresql',
+        'ENGINE': 'django_tenants.postgresql_backend',
         'NAME': env('DB_NAME', default='Zitr Task'),
         'USER': env('DB_USER', default='postgres'),
         'PASSWORD': env('DB_PASSWORD', default=''),
@@ -205,7 +255,7 @@ CORS_ALLOW_CREDENTIALS = True
 CORS_ALLOW_HEADERS = [
     'accept', 'accept-encoding', 'authorization', 'content-type',
     'dnt', 'origin', 'user-agent', 'x-csrftoken', 'x-requested-with',
-    'x-company-id', 'x-tenant-host', 'x-branch-id',
+    'x-company-id', 'x-tenant-host', 'x-tenant-schema', 'x-schema-name', 'x-branch-id',
 ]
 
 CSRF_TRUSTED_ORIGINS = [

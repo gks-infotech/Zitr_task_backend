@@ -23,7 +23,12 @@ from apps.activity_log.models import AuditEntry
 from apps.notifications.models import Notification, NotificationType
 from apps.product_types.models import PredefinedTask, ProductType, StageDefinition, WorkflowTemplate
 from apps.tasks.models import Subtask, Task, TaskStatus
-from apps.tenancy.branch_scope import apply_branch_scope, assert_object_branch_allowed, default_branch_for_create
+from apps.tenancy.branch_scope import (
+    apply_branch_scope,
+    assert_object_branch_allowed,
+    default_branch_for_create,
+    require_branch_for_create,
+)
 from apps.tenancy.mixins import BranchScopedMixin
 from apps.tenancy.permissions import ErpResourcePermission, IsCompanyAdmin, SameTenantPermission
 from apps.users.models import Role, User
@@ -277,9 +282,10 @@ class ProjectListAPIView(BranchScopedMixin, generics.ListCreateAPIView):
                 'created_by': user,
                 'status': serializer.validated_data.get('status', 'active'),
             }
-            branch = default_branch_for_create(self.request)
-            if branch is not None and (not serializer.validated_data.get('branch')):
-                save_kwargs['branch'] = branch
+            if not serializer.validated_data.get('branch'):
+                branch = require_branch_for_create(self.request)
+                if branch is not None:
+                    save_kwargs['branch'] = branch
 
             code = serializer.validated_data.get('code')
             if not code:

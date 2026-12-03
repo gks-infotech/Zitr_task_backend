@@ -37,8 +37,13 @@ def _apply_org_access(user: User, row: dict, *, multiple_branches_enabled: bool)
         scope = 'all'
         ids: list[str] = []
     else:
-        scope = 'branch'
         ids = [str(x) for x in (row.get('unit_external_ids') or []) if x]
+        # Branch scope with no units makes the user invisible on every list —
+        # treat as company-wide until central sends real unit ids.
+        if not ids:
+            scope = 'all'
+        else:
+            scope = 'branch'
 
     changed = False
     if user.org_access_scope != scope:

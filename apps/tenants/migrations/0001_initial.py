@@ -1,0 +1,54 @@
+import django.db.models.deletion
+import django_tenants.postgresql_backend.base
+from django.db import migrations, models
+
+
+class Migration(migrations.Migration):
+
+    initial = True
+
+    dependencies = []
+
+    operations = [
+        migrations.CreateModel(
+            name='Client',
+            fields=[
+                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
+                ('schema_name', models.CharField(
+                    db_index=True,
+                    max_length=63,
+                    unique=True,
+                    validators=[django_tenants.postgresql_backend.base._check_schema_name],
+                )),
+                ('name', models.CharField(max_length=255)),
+                ('external_tenant_id', models.CharField(
+                    blank=True, db_index=True, max_length=64, null=True, unique=True,
+                )),
+                ('is_active', models.BooleanField(default=True)),
+                ('enabled_modules', models.JSONField(blank=True, default=list)),
+                ('created_at', models.DateTimeField(auto_now_add=True)),
+                ('updated_at', models.DateTimeField(auto_now=True)),
+            ],
+            options={
+                'ordering': ['-created_at'],
+            },
+        ),
+        migrations.CreateModel(
+            name='Domain',
+            fields=[
+                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
+                ('domain', models.CharField(db_index=True, max_length=253, unique=True)),
+                ('is_primary', models.BooleanField(db_index=True, default=True)),
+                ('created_at', models.DateTimeField(auto_now_add=True)),
+                ('updated_at', models.DateTimeField(auto_now=True)),
+                ('tenant', models.ForeignKey(
+                    on_delete=django.db.models.deletion.CASCADE,
+                    related_name='domains',
+                    to='tenants.client',
+                )),
+            ],
+            options={
+                'ordering': ['-is_primary', 'domain'],
+            },
+        ),
+    ]

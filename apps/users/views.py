@@ -58,6 +58,9 @@ class PasswordResetRequestView(APIView):
             email_configured,
             send_password_reset_email,
         )
+        from .schema_auth import activate_standalone_schema
+
+        activate_standalone_schema(request)
 
         serializer = PasswordResetRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -133,6 +136,10 @@ class PasswordResetConfirmView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request, *args, **kwargs):
+        from .schema_auth import activate_standalone_schema
+
+        activate_standalone_schema(request)
+
         serializer = PasswordResetConfirmSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         uid = serializer.validated_data['uid']
@@ -209,16 +216,21 @@ class UserViewSet(viewsets.ModelViewSet):
     serializer_class = UserSerializer
     # List/retrieve stay open for assignee pickers; writes gated below.
     permission_classes = [IsAuthenticated]
+    filterset_fields = ['is_active', 'role']
+    search_fields = ['full_name', 'email', 'user_code', 'phone']
+    ordering_fields = ['created_at', 'full_name', 'email', 'role']
+    ordering = ['-created_at']
 
     def get_queryset(self):
         user = self.request.user
         if not user.is_authenticated or not user.company:
             return User.objects.none()
-        # All users in the same company — tenant isolation
+        # All users in the same company — tenant/schema isolation
         qs = User.objects.filter(company=user.company).select_related(
             'department', 'team', 'designation',
         )
         # When multi-unit mode is on, only users assigned to the active unit
+        # (admins see full roster — see users_for_active_branch).
         from apps.users.user_access_sync import (
             refresh_company_user_access_from_central,
             users_for_active_branch,
@@ -227,7 +239,7 @@ class UserViewSet(viewsets.ModelViewSet):
             refresh_company_user_access_from_central(user.company)
         except Exception:
             pass
-        return users_for_active_branch(qs, self.request)
+        return users_for_active_branch(qs, self.request).order_by('-created_at', 'full_name')
 
     def get_permissions(self):
         if self.action in ['create', 'destroy', 'invite', 'create_employee', 'deactivate', 'activate']:
@@ -280,6 +292,8 @@ class UserViewSet(viewsets.ModelViewSet):
         if data.get('designation'):
             user.designation_id = data['designation']
         user.save()
+        from apps.users.user_access_sync import stamp_user_org_access_from_request
+        stamp_user_org_access_from_request(user, request)
 
         return Response({
             'user': UserSerializer(user).data,
@@ -312,10 +326,27 @@ class UserViewSet(viewsets.ModelViewSet):
             role_slug=role,
             role_name=dict(Role.choices).get(role, role),
         )
+        from apps.users.user_access_sync import stamp_user_org_access_from_request
+        stamp_user_org_access_from_request(user, request)
         return Response({
             'user': UserSerializer(user).data,
             'message': 'Employee created successfully.',
         }, status=status.HTTP_201_CREATED)
+
+    @action(detail=False, methods=['get'], url_path='summary')
+    def summary(self, request):
+        """KPI strip for Users page — same company/branch visibility as list."""
+        qs = self.filter_queryset(self.get_queryset())
+        total = qs.count()
+        active = qs.filter(is_active=True).count()
+        inactive = qs.filter(is_active=False).count()
+        admins_managers = qs.filter(role__in=[Role.ADMIN, Role.MANAGER, Role.CEO]).count()
+        return Response({
+            'total': total,
+            'active': active,
+            'inactive': inactive,
+            'admins_managers': admins_managers,
+        })
 
     @action(detail=True, methods=['post'], permission_classes=[IsAuthenticated, IsCompanyAdmin])
     def deactivate(self, request, pk=None):

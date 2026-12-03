@@ -6,7 +6,6 @@ from __future__ import annotations
 
 from django.conf import settings
 from django.db import transaction
-from django.utils.text import slugify
 from rest_framework import status
 from rest_framework.permissions import BasePermission
 from rest_framework.response import Response
@@ -14,6 +13,15 @@ from rest_framework.views import APIView
 
 from apps.tenancy.models import Company
 from apps.tenancy.module_catalog import effective_modules
+from apps.tenants.services import (
+    activate_for_external_tenant,
+    activate_public,
+    drop_client_and_schema,
+    get_client_by_external_id,
+    provision_tenant,
+    sync_client_modules,
+    tenant_context,
+)
 
 
 def _internal_key() -> str:
@@ -38,7 +46,7 @@ def _apply_enabled_modules(company: Company, raw_modules) -> list:
     Accept full effective list or optional-only list from Platform Admin.
     Always merge core features.
 
-    None â†’ leave existing value (or core-only if never set). Never expand to
+    None → leave existing value (or core-only if never set). Never expand to
     all optional modules — empty list means core-only.
     """
     from apps.tenancy.module_catalog import CORE_FEATURES, OPTIONAL_FEATURES
@@ -61,15 +69,14 @@ def _apply_enabled_modules(company: Company, raw_modules) -> list:
 
 class ProvisionCompanyView(APIView):
     """
-    Create or update a Zitr Task Company linked to an ERP tenant UUID.
-    Called by User-service when the zitrflow product is enabled for a tenant.
-    Accepts enabled_modules for optional feature wiring.
+    Create or update a Zitr Task company schema linked to an SSO tenant id.
+    Called by User-service when Zitr Task is enabled for a tenant.
+    Creates PostgreSQL schema + migrates + seeds in-schema Company/RBAC.
     """
 
     permission_classes = [InternalKeyPermission]
     authentication_classes = []
 
-    @transaction.atomic
     def post(self, request):
         tenant_id = str(request.data.get('external_tenant_id') or '').strip()
         name = (request.data.get('name') or '').strip()
@@ -80,64 +87,40 @@ class ProvisionCompanyView(APIView):
             )
 
         raw_modules = request.data.get('enabled_modules', None)
-        company = Company.objects.filter(external_tenant_id=tenant_id).first()
-        if company:
-            changed = []
-            if company.name != name:
-                company.name = name
-                changed.append('name')
-            # Re-activate soft-disabled tenants when User/CRM re-provisions.
-            if not company.is_active:
-                company.is_active = True
-                changed.append('is_active')
-            if changed:
-                company.save(update_fields=[*changed, 'updated_at'])
-            # Explicit list from User service; if omitted, keep current (or core-only)
-            modules = _apply_enabled_modules(
-                company,
-                raw_modules if raw_modules is not None else (company.enabled_modules or None),
+        schema_name = (request.data.get('schema_name') or '').strip() or None
+        existing = get_client_by_external_id(tenant_id)
+        was_inactive = bool(existing and not existing.is_active)
+
+        try:
+            client, company, created = provision_tenant(
+                external_tenant_id=tenant_id,
+                name=name,
+                schema_name=schema_name,
+                enabled_modules=raw_modules if raw_modules is not None else (
+                    list(existing.enabled_modules) if existing else None
+                ),
             )
-            return Response({
-                'id': str(company.id),
-                'name': company.name,
-                'slug': company.slug,
-                'external_tenant_id': company.external_tenant_id,
-                'enabled_modules': modules,
-                'created': False,
-                'reactivated': 'is_active' in changed,
-            })
+        except Exception as exc:
+            return Response(
+                {'detail': f'Provisioning failed: {exc}'},
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
-        base_slug = slugify(name) or f'tenant-{tenant_id[:8]}'
-        slug = base_slug
-        idx = 1
-        while Company.objects.filter(slug=slug).exists():
-            slug = f'{base_slug}-{idx}'
-            idx += 1
-
-        from apps.tenancy.module_catalog import CORE_FEATURES
-        company = Company.objects.create(
-            name=name,
-            slug=slug,
-            external_tenant_id=tenant_id,
-            # Core-only until modules payload applied (empty optionals is valid)
-            enabled_modules=list(CORE_FEATURES),
-        )
-        modules = _apply_enabled_modules(company, raw_modules if raw_modules is not None else [])
-        from apps.rbac.services import seed_company_rbac
-        seed_company_rbac(company)
         return Response({
             'id': str(company.id),
             'name': company.name,
             'slug': company.slug,
-            'external_tenant_id': company.external_tenant_id,
-            'enabled_modules': modules,
-            'created': True,
-        }, status=status.HTTP_201_CREATED)
+            'external_tenant_id': client.external_tenant_id,
+            'schema_name': client.schema_name,
+            'enabled_modules': list(company.enabled_modules or []),
+            'created': created,
+            'reactivated': was_inactive and client.is_active,
+        }, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
 
 
 class SyncCompanyModulesView(APIView):
     """
-    Sync product feature entitlements for an existing company.
+    Sync product feature entitlements for an existing company schema.
     Called by User-service after Platform Admin edits modules/features.
     """
 
@@ -151,29 +134,23 @@ class SyncCompanyModulesView(APIView):
                 {'detail': 'external_tenant_id is required.'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
-        company = Company.objects.filter(external_tenant_id=tenant_id).first()
-        if not company:
+        product_enabled = bool(request.data.get('product_enabled', True))
+        client, company, modules = sync_client_modules(
+            tenant_id,
+            product_enabled=product_enabled,
+            enabled_modules=request.data.get('enabled_modules'),
+        )
+        if not client:
             return Response(
                 {'detail': 'Company not found.', 'found': False},
                 status=status.HTTP_404_NOT_FOUND,
             )
-        product_enabled = bool(request.data.get('product_enabled', True))
-        if product_enabled:
-            modules = _apply_enabled_modules(company, request.data.get('enabled_modules'))
-            if not company.is_active:
-                company.is_active = True
-                company.save(update_fields=['is_active', 'updated_at'])
-        else:
-            # Disable product access — do not leave core features active
-            company.enabled_modules = []
-            company.is_active = False
-            company.save(update_fields=['enabled_modules', 'is_active', 'updated_at'])
-            modules = []
         return Response({
-            'id': str(company.id),
-            'external_tenant_id': company.external_tenant_id,
+            'id': str(company.id) if company else str(client.id),
+            'external_tenant_id': client.external_tenant_id,
+            'schema_name': client.schema_name,
             'product_enabled': product_enabled,
-            'is_active': company.is_active,
+            'is_active': client.is_active,
             'enabled_modules': modules,
             'found': True,
         })
@@ -181,8 +158,7 @@ class SyncCompanyModulesView(APIView):
 
 class SyncUserStatusView(APIView):
     """
-    Sync a user's active/inactive flag from User service into Zitr Task.
-    Called when a tenant admin activates or deactivates a user centrally.
+    Sync a user's active/inactive flag from User service into the company schema.
     """
 
     permission_classes = [InternalKeyPermission]
@@ -206,39 +182,64 @@ class SyncUserStatusView(APIView):
             return Response({'detail': 'Invalid user_id.'}, status=status.HTTP_400_BAD_REQUEST)
 
         is_active = bool(request.data.get('is_active'))
-        user = User.objects.filter(id=user_uuid).first()
-        if not user:
-            email = (request.data.get('email') or '').strip().lower()
-            if email:
-                user = User.objects.filter(email__iexact=email).first()
-        if not user:
+        tenant_id = str(request.data.get('external_tenant_id') or '').strip()
+
+        def _apply(user):
+            if user.is_active != is_active:
+                user.is_active = is_active
+                user.save(update_fields=['is_active', 'updated_at'])
             return Response({
-                'user_id': str(user_uuid),
-                'found': False,
-                'is_active': is_active,
+                'user_id': str(user.id),
+                'found': True,
+                'is_active': user.is_active,
             })
 
-        if user.is_active != is_active:
-            user.is_active = is_active
-            user.save(update_fields=['is_active', 'updated_at'])
+        if tenant_id:
+            try:
+                _client, _company = activate_for_external_tenant(tenant_id)
+            except ValueError as exc:
+                return Response({'detail': str(exc), 'found': False}, status=status.HTTP_404_NOT_FOUND)
+            user = User.objects.filter(id=user_uuid).first()
+            if not user:
+                email = (request.data.get('email') or '').strip().lower()
+                if email:
+                    user = User.objects.filter(email__iexact=email).first()
+            if not user:
+                return Response({
+                    'user_id': str(user_uuid),
+                    'found': False,
+                    'is_active': is_active,
+                })
+            return _apply(user)
+
+        # Fallback: search active clients (rare — prefer external_tenant_id)
+        from apps.tenants.services import for_each_active_client
+        for client in for_each_active_client():
+            with tenant_context(client):
+                user = User.objects.filter(id=user_uuid).first()
+                if not user:
+                    email = (request.data.get('email') or '').strip().lower()
+                    if email:
+                        user = User.objects.filter(email__iexact=email).first()
+                if user:
+                    return _apply(user)
 
         return Response({
-            'user_id': str(user.id),
-            'found': True,
-            'is_active': user.is_active,
+            'user_id': str(user_uuid),
+            'found': False,
+            'is_active': is_active,
         })
 
 
 class SyncProvisionUserView(APIView):
     """
-    Create or update a Zitr Task user from the central User service.
-    Called when a tenant admin creates/edits a user assigned to Zitr Task.
+    Create or update a Zitr Task user mirror inside the company schema.
+    User details are supplied by the SSO portal (central User service).
     """
 
     permission_classes = [InternalKeyPermission]
     authentication_classes = []
 
-    @transaction.atomic
     def post(self, request):
         from apps.users.central_provision import upsert_user_from_central
 
@@ -251,14 +252,16 @@ class SyncProvisionUserView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        company = Company.objects.filter(external_tenant_id=tenant_id, is_active=True).first()
-        if not company:
+        try:
+            _client, company = activate_for_external_tenant(tenant_id)
+        except ValueError as exc:
             return Response(
-                {'detail': 'Company not found or inactive.', 'found': False},
+                {'detail': str(exc), 'found': False},
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        user, created = upsert_user_from_central(company, request.data)
+        with transaction.atomic():
+            user, created = upsert_user_from_central(company, request.data)
         if not user:
             return Response(
                 {'detail': 'Could not provision user.', 'found': False},
@@ -271,81 +274,19 @@ class SyncProvisionUserView(APIView):
             'found': True,
             'created': created,
             'is_active': user.is_active,
+            'schema_name': _client.schema_name,
         }, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
-
-
-def _delete_company_hard(company: Company) -> None:
-    """
-    Remove a company and its tenant data.
-    Deletes company-scoped rows that PROTECT users first, then deletes company
-    (CASCADE removes users and remaining tenant data). Soft-deletes on ProtectedError.
-    """
-    from django.contrib.auth import get_user_model
-    from django.db.models.deletion import ProtectedError
-
-    User = get_user_model()
-
-    company.owner = None
-    company.save(update_fields=['owner', 'updated_at'])
-
-    user_ids = list(User.objects.filter(company=company).values_list('pk', flat=True))
-
-    # Company-scoped models that PROTECT User — delete before cascading users
-    for import_path, model_name, filter_kwargs in (
-        ('apps.follow_ups.models', 'FollowUp', {'company': company}),
-        ('apps.reviews.models', 'Review', {'company': company}),
-        ('apps.time_logs.models', 'TimeLog', {'company': company}),
-        ('apps.projects.models', 'Project', {'company': company}),
-        ('apps.tasks.models', 'Task', {'company': company}),
-        ('apps.tasks.models', 'Subtask', {'company': company}),
-        ('apps.activity_log.models', 'AuditEntry', {'company': company}),
-    ):
-        try:
-            mod = __import__(import_path, fromlist=[model_name])
-            getattr(mod, model_name).objects.filter(**filter_kwargs).delete()
-        except Exception:
-            pass
-
-    try:
-        from apps.comments.models import Comment
-        if user_ids:
-            Comment.objects.filter(author_id__in=user_ids).delete()
-    except Exception:
-        pass
-
-    try:
-        from apps.reviews.models import ReviewComment
-        if user_ids:
-            ReviewComment.objects.filter(author_id__in=user_ids).delete()
-    except Exception:
-        pass
-
-    try:
-        company.delete()
-    except ProtectedError:
-        import uuid as _uuid
-        company.is_active = False
-        company.external_tenant_id = None
-        suffix = str(_uuid.uuid4())[:8]
-        base_slug = (company.slug or 'company')[:50]
-        company.slug = f'{base_slug}-del-{suffix}'
-        company.name = f'{company.name} (deleted)'
-        company.save(update_fields=[
-            'is_active', 'external_tenant_id', 'slug', 'name', 'updated_at',
-        ])
-        User.objects.filter(company=company).update(is_active=False)
 
 
 class DeleteCompanyView(APIView):
     """
-    Delete (or soft-delete) a Zitr Task Company linked to an ERP tenant UUID.
+    Drop the company PostgreSQL schema and remove the public Client registry row.
     Called by User-service Platform Admin when a client/tenant is deleted.
     """
 
     permission_classes = [InternalKeyPermission]
     authentication_classes = []
 
-    @transaction.atomic
     def post(self, request):
         tenant_id = str(request.data.get('external_tenant_id') or '').strip()
         if not tenant_id:
@@ -354,26 +295,28 @@ class DeleteCompanyView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        company = Company.objects.filter(external_tenant_id=tenant_id).first()
-        if not company:
+        activate_public()
+        client = get_client_by_external_id(tenant_id)
+        if not client:
             return Response({
                 'found': False,
                 'deleted': False,
                 'external_tenant_id': tenant_id,
             })
 
-        company_id = str(company.id)
-        name = company.name
-        _delete_company_hard(company)
+        company_id = str(client.id)
+        name = client.name
+        schema_name = client.schema_name
+        drop_client_and_schema(client)
 
-        # Confirm hard delete vs soft
-        still = Company.objects.filter(pk=company_id).first()
+        still = get_client_by_external_id(tenant_id)
         return Response({
             'found': True,
             'deleted': still is None,
-            'soft_deleted': still is not None and not still.is_active,
+            'soft_deleted': False,
             'id': company_id,
             'name': name,
+            'schema_name': schema_name,
             'external_tenant_id': tenant_id,
         })
 
@@ -546,10 +489,11 @@ class CrmCreateProjectView(APIView):
         if not client_name:
             client_name = name
 
-        company = Company.objects.filter(external_tenant_id=tenant_id, is_active=True).first()
-        if not company:
-            inactive = Company.objects.filter(external_tenant_id=tenant_id, is_active=False).first()
-            if inactive:
+        try:
+            _client, company = activate_for_external_tenant(tenant_id)
+        except ValueError:
+            inactive = get_client_by_external_id(tenant_id)
+            if inactive and not inactive.is_active:
                 return Response(
                     {
                         'detail': (
@@ -770,10 +714,11 @@ class CrmConvertOptionsView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        company = Company.objects.filter(external_tenant_id=tenant_id, is_active=True).first()
-        if not company:
-            inactive = Company.objects.filter(external_tenant_id=tenant_id, is_active=False).first()
-            if inactive:
+        try:
+            _client, company = activate_for_external_tenant(tenant_id)
+        except ValueError:
+            inactive = get_client_by_external_id(tenant_id)
+            if inactive and not inactive.is_active:
                 return Response(
                     {
                         'detail': (

@@ -315,7 +315,10 @@ def assert_object_branch_allowed(obj, request, field='branch_id', strict=False):
 def resolve_active_branch_id(request, authorised: List[Branch]) -> Optional[uuid.UUID]:
     """
     Pick active Branch.id from X-Branch-Id header, default claim, or sole authorised branch.
-    Raises PermissionDenied if header names an unauthorised branch.
+
+    Stale X-Branch-Id values (common after tenant switch / local→server) are
+    ignored and we fall back to the default unit — raising 403 here turned
+    empty live lists into "Could not load tasks" instead of an empty state.
     """
     if not authorised:
         return None
@@ -330,9 +333,12 @@ def resolve_active_branch_id(request, authorised: List[Branch]) -> Optional[uuid
             header_raw = None
     header_id = parse_uuid(header_raw)
     if header_id:
-        if header_id not in allowed:
-            raise PermissionDenied('Unauthorised branch selection.')
-        return header_id
+        if header_id in allowed:
+            return header_id
+        logger.warning(
+            'Ignoring unauthorised X-Branch-Id %s; falling back to default unit',
+            header_id,
+        )
 
     _, default_ext, _ = jwt_branch_claims(request)
     if default_ext:
@@ -357,6 +363,20 @@ def default_branch_for_create(request) -> Optional[Branch]:
     if not active_id:
         return None
     return Branch.objects.filter(id=active_id).first()
+
+
+def require_branch_for_create(request) -> Optional[Branch]:
+    """
+    Like default_branch_for_create, but when multi-branch filtering is on,
+    refuse creates without an active unit so records are never invisible
+    under strict apply_branch_scope (list-after-create parity).
+    """
+    branch = default_branch_for_create(request)
+    if getattr(request, 'branch_filtering_enabled', False) and branch is None:
+        raise PermissionDenied(
+            'Select an organisation unit before creating records.'
+        )
+    return branch
 
 
 def branches_payload(request) -> dict:

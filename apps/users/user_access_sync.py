@@ -122,12 +122,22 @@ def users_for_active_branch(qs, request):
     """
     Restrict a User queryset to people who may work in the active hierarchy unit.
     No-op when branch filtering is off.
+
+    Company admins / CEOs see the full company roster (create → list parity).
+    Assignee pickers that need unit isolation should pass a non-admin context
+    or filter client-side; org admins must see users they just created.
     """
     ensure = getattr(request, 'ensure_branch_context', None)
     if callable(ensure):
         ensure()
     if not getattr(request, 'branch_filtering_enabled', False):
         return qs
+
+    viewer = getattr(request, 'user', None)
+    if viewer is not None and getattr(viewer, 'is_authenticated', False):
+        role = (getattr(viewer, 'role', None) or '').strip().lower()
+        if role in ('admin', 'ceo') or getattr(viewer, 'is_admin', False):
+            return qs
 
     active_id = getattr(request, 'active_branch_id', None)
     if not active_id:
@@ -142,6 +152,47 @@ def users_for_active_branch(qs, request):
     return qs.filter(
         Q(org_access_scope='all') | Q(org_unit_external_ids__contains=[ext])
     )
+
+
+def stamp_user_org_access_from_request(user, request) -> None:
+    """
+    Ensure a newly created local user is visible under the active org unit.
+    Prefer company-wide ('all') when the creator has all-scope; otherwise
+    stamp the active unit so list-after-create works on multi-branch servers.
+    """
+    ensure = getattr(request, 'ensure_branch_context', None)
+    if callable(ensure):
+        ensure()
+    if not getattr(request, 'branch_filtering_enabled', False):
+        if not user.org_access_scope:
+            user.org_access_scope = 'all'
+            user.save(update_fields=['org_access_scope', 'updated_at'])
+        return
+
+    creator = getattr(request, 'user', None)
+    creator_scope = getattr(creator, 'org_access_scope', 'all') or 'all'
+    if creator_scope == 'all':
+        if user.org_access_scope != 'all' or user.org_unit_external_ids:
+            user.org_access_scope = 'all'
+            user.org_unit_external_ids = []
+            user.save(update_fields=['org_access_scope', 'org_unit_external_ids', 'updated_at'])
+        return
+
+    from apps.tenancy.branch_scope import default_branch_for_create
+    branch = default_branch_for_create(request)
+    if not branch or not branch.external_id:
+        user.org_access_scope = 'all'
+        user.org_unit_external_ids = []
+        user.save(update_fields=['org_access_scope', 'org_unit_external_ids', 'updated_at'])
+        return
+
+    ext = str(branch.external_id)
+    ids = list(user.org_unit_external_ids or [])
+    if ext not in ids:
+        ids.append(ext)
+    user.org_access_scope = 'branch'
+    user.org_unit_external_ids = ids
+    user.save(update_fields=['org_access_scope', 'org_unit_external_ids', 'updated_at'])
 
 
 def assert_user_allowed_for_active_branch(user_obj, request, field_label='User'):

@@ -4,9 +4,10 @@ Celery tasks for recurring task generation.
 The `spawn_due_recurring_tasks` task is scheduled to run once per day
 (at midnight UTC) by `django-celery-beat`.
 
-It processes:
-  1. Project Tasks (Task model) — finds active series roots and spawns next occurrence.
-  2. Personal Tasks (PersonalTask model) — same logic for user-private recurring tasks.
+It processes each active company schema independently:
+  1. Project Tasks (Task model)
+  2. Personal Tasks (PersonalTask model)
+  3. Follow-Ups (FollowUp model)
 """
 import logging
 from celery import shared_task
@@ -15,14 +16,7 @@ from django.utils import timezone
 logger = logging.getLogger(__name__)
 
 
-@shared_task(bind=True, name='tasks.spawn_due_recurring_tasks', max_retries=3)
-def spawn_due_recurring_tasks(self):
-    """
-    Date-wise recurring task generator — runs daily.
-
-    For every active recurring series (project Tasks, PersonalTasks, and FollowUps),
-    compute whether today is the next scheduled date. If yes, create exactly one new occurrence.
-    """
+def _spawn_in_active_schema(today):
     from apps.tasks.models import Task
     from apps.tasks.services import maybe_spawn_next_occurrence
     from apps.personal_tasks.models import PersonalTask
@@ -30,13 +24,9 @@ def spawn_due_recurring_tasks(self):
     from apps.follow_ups.models import FollowUp
     from apps.follow_ups.services import maybe_spawn_next_follow_up_occurrence
 
-    today = timezone.now().date()
-    logger.info(f'[RecurringTasks] Running daily spawn job for {today}')
-
     created_count = 0
     error_count = 0
 
-    # ── 1. Project Tasks ─────────────────────────────────────────────────────
     root_tasks = Task.objects.filter(
         is_recurring=True,
         occurrence_number=1,
@@ -45,8 +35,6 @@ def spawn_due_recurring_tasks(self):
         recurrence_rule__is_ended=False,
         parent_series_id__isnull=False,
     ).select_related('recurrence_rule', 'company', 'project', 'assignee', 'created_by')
-
-    logger.info(f'[RecurringTasks] Found {root_tasks.count()} active project task series roots')
 
     for task in root_tasks:
         try:
@@ -64,7 +52,6 @@ def spawn_due_recurring_tasks(self):
                 exc_info=True,
             )
 
-    # ── 2. Personal Tasks ─────────────────────────────────────────────────────
     personal_root_tasks = PersonalTask.objects.filter(
         is_recurring=True,
         occurrence_number=1,
@@ -73,8 +60,6 @@ def spawn_due_recurring_tasks(self):
         recurrence_rule__is_ended=False,
         parent_series_id__isnull=False,
     ).select_related('recurrence_rule', 'user')
-
-    logger.info(f'[RecurringTasks] Found {personal_root_tasks.count()} active personal task series roots')
 
     for personal_task in personal_root_tasks:
         try:
@@ -92,7 +77,6 @@ def spawn_due_recurring_tasks(self):
                 exc_info=True,
             )
 
-    # ── 3. Follow-Ups ─────────────────────────────────────────────────────────
     root_follow_ups = FollowUp.objects.filter(
         is_recurring=True,
         occurrence_number=1,
@@ -101,8 +85,6 @@ def spawn_due_recurring_tasks(self):
         recurrence_rule__is_ended=False,
         parent_series_id__isnull=False,
     ).select_related('recurrence_rule', 'company', 'assignee', 'created_by')
-
-    logger.info(f'[RecurringTasks] Found {root_follow_ups.count()} active follow-up series roots')
 
     for follow_up in root_follow_ups:
         try:
@@ -120,13 +102,43 @@ def spawn_due_recurring_tasks(self):
                 exc_info=True,
             )
 
+    return created_count, error_count
+
+
+@shared_task(bind=True, name='tasks.spawn_due_recurring_tasks', max_retries=3)
+def spawn_due_recurring_tasks(self):
+    """
+    Date-wise recurring task generator — runs daily across every active company schema.
+    """
+    from apps.tenants.services import for_each_active_client, tenant_context
+
+    today = timezone.now().date()
+    logger.info(f'[RecurringTasks] Running daily spawn job for {today}')
+
+    created_count = 0
+    error_count = 0
+    schemas = 0
+
+    for client in for_each_active_client():
+        schemas += 1
+        try:
+            with tenant_context(client):
+                c, e = _spawn_in_active_schema(today)
+                created_count += c
+                error_count += e
+        except Exception as exc:
+            error_count += 1
+            logger.error(
+                f'[RecurringTasks] Schema {client.schema_name} failed: {exc}',
+                exc_info=True,
+            )
+
     logger.info(
-        f'[RecurringTasks] Done. Created: {created_count}, Errors: {error_count}'
+        f'[RecurringTasks] Done. Schemas: {schemas}, Created: {created_count}, Errors: {error_count}'
     )
     return {
         'date': str(today),
+        'schemas': schemas,
         'created': created_count,
         'errors': error_count,
     }
-
-

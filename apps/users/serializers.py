@@ -86,20 +86,35 @@ class RegisterSerializer(serializers.ModelSerializer):
         fields = ['email', 'full_name', 'password', 'company_name']
 
     def create(self, validated_data):
-        from apps.tenancy.models import Company
-        import uuid, re
+        import uuid
+
+        from django.conf import settings
+
+        from apps.rbac.models import synthetic_role_id
+        from apps.tenants.services import (
+            activate_client,
+            ensure_company_in_schema,
+            provision_tenant,
+            sanitize_schema_name,
+        )
 
         company_name = validated_data.pop('company_name', 'My Company')
         password = validated_data.pop('password')
 
-        # Create company for this owner
-        slug = re.sub(r'[^a-z0-9]+', '-', company_name.lower()).strip('-')
-        slug = f"{slug}-{str(uuid.uuid4())[:8]}"
-        company = Company.objects.create(name=company_name, slug=slug)
-
-        from apps.rbac.models import synthetic_role_id
-        from apps.rbac.services import seed_company_rbac
-        seed_company_rbac(company)
+        # Standalone register: provision a dedicated schema for this company
+        schema = sanitize_schema_name(
+            f"{company_name}-{str(uuid.uuid4())[:8]}".lower().replace(' ', '_'),
+            fallback=getattr(settings, 'STANDALONE_SCHEMA_NAME', 'club'),
+        )
+        external_id = f'standalone-{uuid.uuid4()}'
+        client, company, _created = provision_tenant(
+            external_tenant_id=external_id,
+            name=company_name,
+            schema_name=schema,
+            enabled_modules=[],
+        )
+        activate_client(client)
+        company = ensure_company_in_schema(client, name=company_name)
 
         admin_role_id = synthetic_role_id(company.id, Role.ADMIN)
         user = User.objects.create_user(
@@ -111,9 +126,8 @@ class RegisterSerializer(serializers.ModelSerializer):
             role_slug=Role.ADMIN,
             role_name='Admin',
         )
-        # Set company owner
         company.owner = user
-        company.save()
+        company.save(update_fields=['owner', 'updated_at'])
         return user
 
 

@@ -61,16 +61,27 @@ class UserBranchFilterTests(TestCase):
         attach_branch_context(request)
         return request
 
-    def test_edappally_lists_only_anas_and_admin(self):
+    def test_admin_sees_full_roster_on_any_branch(self):
+        """Admins must see users they create even when another unit is active."""
         request = self._request(header=self.branch_a.id)
+        qs = users_for_active_branch(User.objects.filter(company=self.company), request)
+        emails = set(qs.values_list('email', flat=True))
+        self.assertIn('a@uco.test', emails)
+        self.assertIn('b@uco.test', emails)
+        self.assertIn('admin@uco.test', emails)
+
+    def test_employee_edappally_lists_only_anas_and_admin(self):
+        request = self._request(header=self.branch_a.id)
+        request.user = self.user_a
         qs = users_for_active_branch(User.objects.filter(company=self.company), request)
         emails = set(qs.values_list('email', flat=True))
         self.assertIn('a@uco.test', emails)
         self.assertIn('admin@uco.test', emails)
         self.assertNotIn('b@uco.test', emails)
 
-    def test_vytilla_lists_only_arjun_and_admin(self):
+    def test_employee_vytilla_lists_only_arjun_and_admin(self):
         request = self._request(header=self.branch_b.id)
+        request.user = self.user_b
         qs = users_for_active_branch(User.objects.filter(company=self.company), request)
         emails = set(qs.values_list('email', flat=True))
         self.assertIn('b@uco.test', emails)
