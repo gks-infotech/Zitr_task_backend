@@ -1,43 +1,87 @@
-# Zitr Task schema multi-tenancy
+# Zitr Task — unified schema multi-tenancy
+
+Single application (no separate SSO portal required).
 
 ## Layout
 
 | Schema | Contents |
 |--------|----------|
-| `public` | `tenants.Client`, `tenants.Domain` (company registry) |
-| `<company>` e.g. `club`, `acme` | Company profile, users (SSO mirrors), RBAC, tasks, projects, … |
+| `public` | `PlatformAdmin`, `Client`, `Domain`, `OnboardingToken` (registry + payment onboarding) |
+| `<company>` e.g. `acme` | Company profile, users, RBAC, tasks, projects, … |
 
-SSO portal will be a **separate project/DB**. Schema tenancy is ready now; local login stays open until you flip the flags.
+Tenant resolution (middleware):
 
-## Auth entry flags (no schema rework later)
+1. `/api/v1/platform/*` and internal paths → stay on `public`
+2. `X-Tenant-Schema` header
+3. Host / subdomain → `Domain` row
+4. Optional local fallback → `STANDALONE_SCHEMA_NAME` (`club`)
 
-| Phase | Backend `.env` | Frontend `.env` |
-|-------|----------------|-----------------|
-| **Now (dev)** | `ERP_AUTH_MODE=standalone`<br>`ALLOW_STANDALONE_LOGIN=true`<br>`SSO_ENFORCE_ONLY=false` | `VITE_ERP_AUTH_MODE=standalone`<br>`VITE_SSO_ENFORCE_ONLY=false`<br>`VITE_TENANT_SCHEMA=club` |
-| **After SSO portal** | `ERP_AUTH_MODE=integrated`<br>`ALLOW_STANDALONE_LOGIN=false`<br>`SSO_ENFORCE_ONLY=true`<br>`SECRET_KEY` = portal secret | `VITE_ERP_AUTH_MODE=integrated`<br>`VITE_SSO_ENFORCE_ONLY=true`<br>`VITE_PORTAL_URL` / `VITE_PORTAL_API_URL` |
+## Auth modes
 
-## Bootstrap (local)
+| Mode | Backend `.env` | Notes |
+|------|----------------|-------|
+| **Unified (default)** | `ERP_AUTH_MODE=standalone`<br>`ALLOW_STANDALONE_LOGIN=true`<br>`SSO_ENFORCE_ONLY=false` | Company login via `/api/v1/auth/`; Platform Admin via `/api/v1/platform/` |
+| Legacy integrated | `ERP_AUTH_MODE=integrated` | Optional; external JWT — not required |
 
-```bash
-python manage.py migrate_schemas --shared
-python manage.py bootstrap_schema_tenancy --schema club --name "Local Club"
+Frontend:
+
+```
+VITE_ERP_AUTH_MODE=standalone
+VITE_SSO_ENFORCE_ONLY=false
+VITE_TENANT_SCHEMA=club   # local fallback only
 ```
 
-Standalone middleware auto-activates `STANDALONE_SCHEMA_NAME` (default `club`).
+Leave `VITE_PORTAL_URL` / `VITE_PORTAL_API_URL` empty.
 
-## SSO onboard (when portal exists)
+## Bootstrap (clean DB)
 
-1. Platform Admin enables Zitr Task for a company.
-2. Portal calls `POST /api/v1/internal/erp/provision-company/` → schema + migrate + Company/RBAC.
-3. Portal creates users → `sync-provision-user` into that schema.
-4. User signs in via portal → JWT → Zitr Task activates schema + upserts user.
+```bash
+python manage.py migrate_zitr_schemas --bootstrap-standalone
+python manage.py bootstrap_platform_admin --email admin@zitr.local --password 'ChangeMe!'
+```
+
+Jenkins / prod (public only, then onboard companies):
+
+```bash
+python manage.py migrate_zitr_schemas --no-tenants
+python manage.py bootstrap_platform_admin --email ops@yourdomain --password '...'
+```
+
+## Payment → Platform → company schema
+
+1. Payment completes → Platform Admin (or payment webhook) creates an onboarding token:
+   `POST /api/v1/platform/onboarding-links/`
+2. Customer opens `FRONTEND_URL/onboard?token=…`
+3. Validate: `GET /api/v1/platform/onboard/validate/?token=…`
+4. Submit org + subdomain (+ admin password):
+   `POST /api/v1/platform/onboard/complete/`
+5. Backend creates `Client` + `Domain` in `public`, migrates `<schema>`, seeds company admin in that schema.
+
+Subdomain availability: `GET /api/v1/platform/onboard/subdomain-available/?subdomain=acme`
+
+## Drop leftover schemas (Nutrisway / Nutriflare)
+
+Cleanup runs **automatically** on app startup and after `migrate_zitr_schemas`
+(`apps.tenants.legacy_cleanup`). Force manually:
+
+```bash
+python manage.py purge_legacy_tenants
+python manage.py purge_legacy_tenants --dry-run
+python manage.py drop_orphan_schema --list-orphans
+```
+
+## Shared vs tenant apps (clean migrate)
+
+Do **not** put `django.contrib.auth`, `django.contrib.admin`, or `token_blacklist` in `SHARED_APPS` — `AUTH_USER_MODEL` is tenant-only (`users.User`). Shared migrate would fail with `relation "users_user" does not exist`.
+
+RBAC `post_migrate` seeding skips the `public` schema.
 
 ## Headers
 
 | Header | Use |
 |--------|-----|
-| `Authorization: Bearer …` | SSO / local JWT |
-| `X-Tenant-Schema` | Explicit schema (FE sends in standalone) |
+| `Authorization: Bearer …` | Company JWT or Platform Admin JWT |
+| `X-Tenant-Schema` | Explicit schema (local / API clients) |
 | `X-Tenant-Host` | Domain-based resolve |
 | `X-Branch-Id` | Branch scope inside schema |
-| `X-ERP-Internal-Key` | S2S provision/sync |
+| `X-ERP-Internal-Key` | Legacy S2S provision (optional) |

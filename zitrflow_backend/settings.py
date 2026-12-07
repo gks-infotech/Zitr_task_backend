@@ -1,4 +1,4 @@
-﻿"""
+"""
 Django settings for Zitr Task — Multi-Tenant SaaS Platform
 """
 import os
@@ -16,60 +16,60 @@ environ.Env.read_env(os.path.join(BASE_DIR, '.env'))
 SECRET_KEY = env('SECRET_KEY', default='django-insecure-dev-key-change-in-production')
 DEBUG = env('DEBUG', default=True)
 ALLOWED_HOSTS = ['*']
-# Keep window.opener so portal â†’ Zitr Task postMessage SSO still works.
 SECURE_CROSS_ORIGIN_OPENER_POLICY = 'same-origin-allow-popups'
 
 # ---------------------------------------------------------------------------
-# Auth entry modes (schema tenancy is always on; this only controls HOW users enter)
+# Unified multi-tenant app (single project — no separate SSO portal required)
 #
-# ERP_AUTH_MODE=standalone  → local /auth/login against STANDALONE_SCHEMA_NAME
-# ERP_AUTH_MODE=integrated  → SSO portal JWT only (ERPJWTAuthentication)
+# - public schema: PlatformAdmin, Client/Domain, OnboardingToken
+# - company schemas: users + Zitr Task product data (resolved by subdomain)
 #
-# Flip to SSO-only later without schema rework:
-#   ERP_AUTH_MODE=integrated
-#   ALLOW_STANDALONE_LOGIN=false   (default when integrated)
+# ERP_AUTH_MODE=standalone (default): company users log in via /api/v1/auth/
+# Legacy ERP_AUTH_MODE=integrated remains available but is optional/legacy.
 # ---------------------------------------------------------------------------
-ERP_AUTH_MODE = env('ERP_AUTH_MODE', default='standalone')  # integrated | standalone
+ERP_AUTH_MODE = env('ERP_AUTH_MODE', default='standalone')  # standalone | integrated
 ERP_INTEGRATED = ERP_AUTH_MODE == 'integrated'
-# Explicit gate for local login/register/password-reset routes.
-# Default: allowed in standalone, blocked in integrated (SSO portal).
 ALLOW_STANDALONE_LOGIN = env.bool(
     'ALLOW_STANDALONE_LOGIN',
-    default=not ERP_INTEGRATED,
+    default=True,
 )
-# When True (and integrated), reject any non-SSO auth path even if misconfigured.
-SSO_ENFORCE_ONLY = env.bool('SSO_ENFORCE_ONLY', default=ERP_INTEGRATED)
+SSO_ENFORCE_ONLY = env.bool('SSO_ENFORCE_ONLY', default=False)
 ERP_INTERNAL_KEY = env('ERP_INTERNAL_KEY', default=SECRET_KEY)
-# Central User/Auth service base URL (roles + module entitlements)
+# Optional legacy central User service (leave empty for unified single-app mode)
 CENTRAL_AUTH_URL = env('CENTRAL_AUTH_URL', default='')
-# Optional same-server loopback (avoids HTTPS hairpin). Example: http://127.0.0.1:8000
 CENTRAL_AUTH_INTERNAL_URL = env('CENTRAL_AUTH_INTERNAL_URL', default='')
-# Host header for unix-socket / loopback calls to User service (public schema domain)
 CENTRAL_AUTH_INTERNAL_HOST = env('CENTRAL_AUTH_INTERNAL_HOST', default='')
 ROLE_PERMISSION_CACHE_TTL = env.int('ROLE_PERMISSION_CACHE_TTL', default=60)
-# Root domain used when creating Domain rows (e.g. acme.localhost)
+# Apex domain for subdomain mapping (acme.<PUBLIC_TENANT_DOMAIN>)
 PUBLIC_TENANT_DOMAIN = env('PUBLIC_TENANT_DOMAIN', default='localhost')
-# Standalone local schema name (dev/test until SSO portal is connected)
+ONBOARDING_TOKEN_EXPIRY_DAYS = env.int('ONBOARDING_TOKEN_EXPIRY_DAYS', default=14)
+# Local/dev fallback schema when Host has no Domain match
 STANDALONE_SCHEMA_NAME = env('STANDALONE_SCHEMA_NAME', default='club')
-# Schema multi-tenancy is always enabled in this codebase (django-tenants).
+STANDALONE_SCHEMA_FALLBACK = env.bool('STANDALONE_SCHEMA_FALLBACK', default=True)
 SCHEMA_TENANCY_ENABLED = True
 
 # ---------------------------------------------------------------------------
 # django-tenants — public registry vs per-company schemas
-# SSO portal uses its own DB; this DB is Zitr Task only, also schema-based.
+# Single Zitr Task DB — public registry + per-company schemas (no separate SSO portal).
+#
+# CRITICAL (clean DB / production migrate):
+# AUTH_USER_MODEL is apps.users.User and lives ONLY in tenant schemas.
+# Do NOT put django.contrib.auth, django.contrib.admin, or
+# rest_framework_simplejwt.token_blacklist in SHARED_APPS — their migrations
+# create FKs to users_user and fail on public with:
+#   ProgrammingError: relation "users_user" does not exist
 # ---------------------------------------------------------------------------
 SHARED_APPS = [
     'django_tenants',
-    'apps.tenants',
+    'apps.tenants',  # Client, Domain, PlatformAdmin, OnboardingToken (public only)
+    'apps.platform_admin',  # Platform Admin entry app (cleanup + URL surface)
     'django.contrib.contenttypes',
-    'django.contrib.auth',
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
-    'django.contrib.admin',
+    # Libraries without User FKs in public schema
     'rest_framework',
     'rest_framework_simplejwt',
-    'rest_framework_simplejwt.token_blacklist',
     'corsheaders',
     'django_filters',
     'drf_yasg',
@@ -77,6 +77,7 @@ SHARED_APPS = [
 
 TENANT_APPS = [
     'django.contrib.contenttypes',
+    # auth / admin / blacklist MUST be tenant-only (depend on users.User)
     'django.contrib.auth',
     'django.contrib.sessions',
     'django.contrib.messages',
@@ -108,8 +109,10 @@ INSTALLED_APPS = list(SHARED_APPS) + [
 
 try:
     import django_celery_beat  # noqa: F401
-    if 'django_celery_beat' not in INSTALLED_APPS:
+    # Beat schedules are global → public schema only (never TENANT_APPS)
+    if 'django_celery_beat' not in SHARED_APPS:
         SHARED_APPS.append('django_celery_beat')
+    if 'django_celery_beat' not in INSTALLED_APPS:
         INSTALLED_APPS.append('django_celery_beat')
 except ImportError:
     pass
@@ -284,7 +287,7 @@ if _csrf_extra:
 # Email (Forgot Password / SMTP) — configure via env; never hardcode secrets
 # Maps from EmailService-style config: Host/Port/Username/Password/EnableSsl
 # ---------------------------------------------------------------------------
-FRONTEND_URL = env('FRONTEND_URL', default='http://localhost:3000').rstrip('/')
+FRONTEND_URL = env('FRONTEND_URL', default='http://localhost:3012').rstrip('/')
 PUBLIC_APP_URL = env('PUBLIC_APP_URL', default=FRONTEND_URL).rstrip('/')
 
 EMAIL_BACKEND = env(

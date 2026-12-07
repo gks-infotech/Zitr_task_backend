@@ -80,12 +80,28 @@ def tenant_context(client: Client):
 
 
 def ensure_domain_for_client(client: Client, domain_name: str | None = None) -> Domain:
-    base = (domain_name or getattr(settings, 'PUBLIC_TENANT_DOMAIN', '') or 'localhost').strip().lower()
-    base = base.split(':')[0]
-    if client.schema_name and base and not base.startswith(f'{client.schema_name}.'):
-        host = f'{client.schema_name}.{base}'
+    """
+    Ensure a primary Domain row for the client.
+
+    Prefer ``client.subdomain`` + PUBLIC_TENANT_DOMAIN (e.g. acme.localhost).
+    ``domain_name`` may be a full host (acme.example.com) or the apex only.
+    """
+    apex = (getattr(settings, 'PUBLIC_TENANT_DOMAIN', '') or 'localhost').strip().lower().split(':')[0]
+    raw = (domain_name or '').strip().lower().split(':')[0]
+    sub = (getattr(client, 'subdomain', None) or '').strip().lower() or None
+    label = sub or (client.schema_name or '').replace('_', '-')
+
+    if raw and '.' in raw and not raw.endswith(f'.{apex}') and raw != apex:
+        # Explicit full host provided (e.g. custom domain)
+        host = raw
+    elif raw and raw != apex and (raw.startswith(f'{label}.') or (sub and raw.startswith(f'{sub}.'))):
+        host = raw
+    elif raw and raw != apex and '.' in raw:
+        host = raw
+    elif label:
+        host = f'{label}.{apex}'
     else:
-        host = base or f'{client.schema_name}.localhost'
+        host = apex or 'localhost'
     host = host[:253]
     domain, _ = Domain.objects.get_or_create(
         domain=host,
@@ -95,6 +111,12 @@ def ensure_domain_for_client(client: Client, domain_name: str | None = None) -> 
         domain.tenant = client
         domain.is_primary = True
         domain.save(update_fields=['tenant', 'is_primary', 'updated_at'])
+    elif not domain.is_primary:
+        domain.is_primary = True
+        domain.save(update_fields=['is_primary', 'updated_at'])
+    if sub and not client.subdomain:
+        client.subdomain = sub
+        client.save(update_fields=['subdomain', 'updated_at'])
     return domain
 
 
@@ -236,9 +258,11 @@ def provision_tenant(
             suffix = f'_{idx}'
             schema = f'{desired_schema[:_SCHEMA_MAX - len(suffix)]}{suffix}'
             idx += 1
+        sub = sanitize_schema_name(schema).replace('_', '-')
         client = Client(
             schema_name=schema,
             name=display,
+            subdomain=sub if not Client.objects.filter(subdomain=sub).exclude(schema_name=schema).exists() else None,
             external_tenant_id=tenant_id,
             is_active=True,
             enabled_modules=list(modules),

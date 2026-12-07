@@ -1,15 +1,25 @@
-﻿# Central Auth JWT Contract (Zitr Task module)
+# Auth JWT notes (Zitr Task)
 
-Shared between the central User/Auth (SSO portal) service and Zitr Task.
+## Unified multi-tenant mode (current default)
 
-## Databases
+Zitr Task is a **single application**. Platform Admin + onboarding tokens live in
+`public`; company users and product data live in each company schema.
+Company login uses `/api/v1/auth/` (SimpleJWT). Platform Admin uses
+`/api/v1/platform/auth/` (separate `platform_admin_id` claim).
+
+See `SCHEMA_TENANCY.md` for subdomain + payment onboarding.
+
+## Legacy: Central Auth / SSO portal contract (optional)
+
+The sections below remain for optional `ERP_AUTH_MODE=integrated` only.
+They are **not required** for the unified single-app deployment.
+
+## Databases (legacy integrated)
 
 | System | Database | Isolation |
 |--------|----------|-----------|
-| SSO portal | Own Postgres DB | django-tenants: public = onboarding/config; per-org schema = portal users/org data |
-| Zitr Task | Own standalone Postgres DB | django-tenants: public = `tenants.Client` / Domain registry; per-org schema = Zitr Task users + product data |
-
-Zitr Task **does not** share a database with the SSO portal. User details in Zitr Task are **mirrors** synced from the portal (JWT upsert + `sync-provision-user`).
+| External SSO portal (optional) | Separate Postgres | Not used in unified mode |
+| Zitr Task | Own Postgres | django-tenants: public = PlatformAdmin / Client / Domain / OnboardingToken; per-org schema = users + product data |
 
 ## Shared secret
 

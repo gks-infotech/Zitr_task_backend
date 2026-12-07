@@ -34,6 +34,8 @@ urlpatterns = [
     path('swagger<format>/', schema_view.without_ui(cache_timeout=0), name='schema-json'),
     path('swagger/', schema_view.with_ui('swagger', cache_timeout=0), name='schema-swagger-ui'),
     path('redoc/', schema_view.with_ui('redoc', cache_timeout=0), name='schema-redoc'),
+    # Platform Admin app (public schema) — org onboarding + tenant registry
+    path('api/v1/platform/', include('apps.platform_admin.urls')),
     path('api/v1/auth/', include('apps.users.urls_auth')),
     path('api/v1/internal/erp/provision-company/', ProvisionCompanyView.as_view(), name='erp-provision-company'),
     path('api/v1/internal/erp/sync-company-modules/', SyncCompanyModulesView.as_view(), name='erp-sync-company-modules'),

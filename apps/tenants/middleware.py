@@ -1,12 +1,12 @@
 """
-Schema tenancy middleware for Zitr Task.
+Schema tenancy middleware for the unified Zitr Task multi-tenant app.
 
-- Internal S2S paths stay on public (Client registry).
-- Standalone mode: auto-activate STANDALONE_SCHEMA_NAME so local login
-  and JWT /me work without an SSO portal.
-- Integrated / SSO mode: start public; ERPJWTAuthentication activates the
-  company schema from JWT tenant_id / schema_name.
-- Optional X-Tenant-Schema / X-Tenant-Host for explicit resolution.
+Resolution order:
+1. Public paths (platform admin, internal S2S, swagger, static) → ``public``
+2. Explicit ``X-Tenant-Schema`` / ``X-Schema-Name`` header
+3. Host / subdomain → Domain row (django-tenants) — primary multi-tenant path
+4. Optional standalone pin (local single-schema fallback only)
+5. Else stay on ``public`` until a tenant context is established
 """
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from apps.tenancy.middleware import TenantMiddleware as CompanyContextMiddleware
 logger = logging.getLogger(__name__)
 
 _PUBLIC_PATH_PREFIXES = (
+    '/api/v1/platform/',
     '/api/v1/internal/',
     '/media/',
     '/static/',
@@ -52,10 +53,7 @@ def _try_activate_schema(schema_name: str):
 
 
 class SchemaTenantMiddleware(TenantMainMiddleware):
-    """
-    Host/X-Tenant-Host resolution when possible; standalone fallback schema;
-    otherwise public until SSO JWT activates the tenant.
-    """
+    """Subdomain / host first; optional standalone schema fallback for local dev."""
 
     def hostname_from_request(self, request):
         tenant_host = request.META.get('HTTP_X_TENANT_HOST')
@@ -83,43 +81,33 @@ class SchemaTenantMiddleware(TenantMainMiddleware):
                 request.tenant = client
                 return None
 
-        # Standalone ONLY: pin API traffic to STANDALONE_SCHEMA_NAME.
-        # Never auto-pin when ERP_AUTH_MODE=integrated — JWT must select the
-        # company schema (prod multi-tenant). Mis-set ALLOW_STANDALONE_LOGIN
-        # must not force every request into the local "club" schema.
-        erp_integrated = getattr(settings, 'ERP_INTEGRATED', False)
+        # Primary multi-tenant path: subdomain / Domain host mapping
+        try:
+            return super().process_request(request)
+        except Exception as exc:
+            logger.debug('Domain tenant resolve failed (%s)', exc)
+
+        # Local single-schema fallback (dev only) — never overrides a real subdomain hit
         allow_standalone = getattr(settings, 'ALLOW_STANDALONE_LOGIN', False)
-        sso_only = getattr(settings, 'SSO_ENFORCE_ONLY', False)
-        if (
-            not erp_integrated
-            and allow_standalone
-            and not sso_only
-            and path.startswith('/api/')
-        ):
+        pin_standalone = getattr(settings, 'STANDALONE_SCHEMA_FALLBACK', True)
+        if allow_standalone and pin_standalone and path.startswith('/api/'):
             standalone = getattr(settings, 'STANDALONE_SCHEMA_NAME', 'club')
             client = _try_activate_schema(standalone)
             if client:
                 request.tenant = client
                 return None
-            connection.set_schema_to_public()
-            request.tenant = None
-            return None
 
-        try:
-            return super().process_request(request)
-        except Exception as exc:
-            logger.debug('Domain tenant resolve failed (%s); using public until JWT', exc)
-            connection.set_schema_to_public()
-            request.tenant = None
-            if path.startswith('/api/'):
-                return None
-            return JsonResponse(
-                {
-                    'detail': 'Tenant not found for this host.',
-                    'code': 'tenant_not_found',
-                },
-                status=404,
-            )
+        connection.set_schema_to_public()
+        request.tenant = None
+        if path.startswith('/api/'):
+            return None
+        return JsonResponse(
+            {
+                'detail': 'Tenant not found for this host.',
+                'code': 'tenant_not_found',
+            },
+            status=404,
+        )
 
 
 class CombinedTenantMiddleware:
