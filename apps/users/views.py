@@ -77,7 +77,12 @@ class PasswordResetRequestView(APIView):
         if user and user.has_usable_password():
             uid = urlsafe_base64_encode(force_bytes(user.pk))
             token = default_token_generator.make_token(user)
-            reset_url = build_password_reset_url(uid, token)
+            reset_url = build_password_reset_url(
+                uid,
+                token,
+                request=request,
+                tenant=getattr(request, 'tenant', None),
+            )
             logger.info(
                 'Password reset requested for %s (uid=%s, frontend=%s)',
                 email,

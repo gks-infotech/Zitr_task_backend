@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 from typing import Optional
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 from django.conf import settings
 from django.core.mail import send_mail
@@ -26,9 +26,37 @@ def frontend_base_url() -> str:
     return str(raw).strip().rstrip('/') or 'http://localhost:3000'
 
 
-def build_password_reset_url(uid: str, token: str) -> str:
-    query = urlencode({'mode': 'reset', 'uid': uid, 'token': token})
-    return f'{frontend_base_url()}/login?{query}'
+def build_password_reset_url(
+    uid: str,
+    token: str,
+    *,
+    request=None,
+    tenant=None,
+) -> str:
+    base = frontend_base_url()
+    params = {'mode': 'reset', 'uid': uid, 'token': token}
+
+    schema_name = getattr(tenant, 'schema_name', '') if tenant is not None else ''
+    if schema_name and schema_name != 'public':
+        params['org'] = schema_name
+
+    # Preserve the tenant subdomain origin (e.g. http://raga.localhost:3012 or
+    # https://amarpvtltd.dev-zitrtask.onzitr.com) so clicking the emailed link
+    # lands back on the right company schema.
+    if request is not None:
+        origin = (request.META.get('HTTP_ORIGIN') or '').strip().rstrip('/')
+        if origin.startswith(('http://', 'https://')):
+            base = origin
+        else:
+            tenant_host = (request.META.get('HTTP_X_TENANT_HOST') or '').strip().split(':')[0].lower()
+            if tenant_host:
+                parsed = urlparse(base)
+                scheme = parsed.scheme or 'https'
+                port = f':{parsed.port}' if parsed.port else ''
+                base = f'{scheme}://{tenant_host}{port}'
+
+    query = urlencode(params)
+    return f'{base}/login?{query}'
 
 
 def email_configured() -> bool:
