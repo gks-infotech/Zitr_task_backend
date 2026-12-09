@@ -39,13 +39,9 @@ def _is_public_path(path: str) -> bool:
 
 
 def _try_activate_schema(schema_name: str):
-    from apps.tenants.models import Client
-    from apps.tenants.services import activate_client, sanitize_schema_name
+    from apps.tenants.services import activate_client, resolve_active_client
 
-    client = Client.objects.filter(
-        schema_name=sanitize_schema_name(schema_name),
-        is_active=True,
-    ).first()
+    client = resolve_active_client(schema_or_slug=schema_name)
     if client:
         activate_client(client)
         return client

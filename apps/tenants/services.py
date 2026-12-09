@@ -64,6 +64,57 @@ def get_client_by_schema(schema_name: str) -> Optional[Client]:
     return Client.objects.filter(schema_name=sanitize_schema_name(schema_name)).first()
 
 
+def resolve_active_client(
+    *,
+    schema_or_slug: str | None = None,
+    host: str | None = None,
+) -> Optional[Client]:
+    """
+    Resolve an active tenant Client in public from a schema name, subdomain slug,
+    or full request hostname.
+    """
+    activate_public()
+
+    raw_schema = (schema_or_slug or '').strip().lower()
+    if raw_schema:
+        sanitized = sanitize_schema_name(raw_schema)
+        client = Client.objects.filter(schema_name=sanitized, is_active=True).first()
+        if client:
+            return client
+        slug_dash = raw_schema.replace('_', '-')
+        client = Client.objects.filter(subdomain__iexact=slug_dash, is_active=True).first()
+        if client:
+            return client
+        if slug_dash != raw_schema:
+            client = Client.objects.filter(subdomain__iexact=raw_schema, is_active=True).first()
+            if client:
+                return client
+
+    raw_host = (host or '').split(':')[0].strip().lower()
+    if raw_host:
+        domain = (
+            Domain.objects.select_related('tenant')
+            .filter(domain__iexact=raw_host, tenant__is_active=True)
+            .first()
+        )
+        if domain and domain.tenant:
+            return domain.tenant
+        if '.' in raw_host:
+            label = raw_host.split('.')[0]
+            if label and label not in {'www', 'localhost', 'erp', 'public'}:
+                client = (
+                    Client.objects.filter(subdomain__iexact=label, is_active=True).first()
+                    or Client.objects.filter(
+                        schema_name=sanitize_schema_name(label),
+                        is_active=True,
+                    ).first()
+                )
+                if client:
+                    return client
+
+    return None
+
+
 def activate_client(client: Client) -> Client:
     connection.set_tenant(client)
     return client

@@ -11,27 +11,52 @@ from apps.tenants.services import (
     activate_client,
     activate_public,
     get_client_by_schema,
+    resolve_active_client,
     sanitize_schema_name,
 )
 
 
 def activate_standalone_schema(request=None) -> bool:
     """
-    Activate STANDALONE_SCHEMA_NAME (or X-Tenant-Schema header) for local auth.
-    Returns True if a client was activated.
+    Activate the tenant schema for auth endpoints (login, refresh, logout,
+    password reset).
+
+    Resolution order:
+    1. Active tenant already resolved on ``request.tenant`` by middleware.
+    2. ``X-Tenant-Schema`` / ``X-Schema-Name`` (matches schema_name or subdomain)
+       and ``X-Tenant-Host`` / request Host (matches Domain or subdomain).
+    3. ``STANDALONE_SCHEMA_NAME`` fallback when no explicit tenant was found.
     """
-    schema = ''
     if request is not None:
-        schema = (
+        existing = getattr(request, 'tenant', None)
+        if existing and getattr(existing, 'is_active', False) and getattr(existing, 'schema_name', '') != 'public':
+            activate_client(existing)
+            return True
+
+        schema_header = (
             request.META.get('HTTP_X_TENANT_SCHEMA')
             or request.META.get('HTTP_X_SCHEMA_NAME')
             or ''
         ).strip()
-    if not schema:
-        schema = getattr(settings, 'STANDALONE_SCHEMA_NAME', 'club')
-    schema = sanitize_schema_name(schema)
+        host_header = (request.META.get('HTTP_X_TENANT_HOST') or '').strip()
+        if not host_header:
+            try:
+                host_header = request.get_host()
+            except Exception:
+                host_header = ''
+
+        client = resolve_active_client(
+            schema_or_slug=schema_header or None,
+            host=host_header or None,
+        )
+        if client:
+            activate_client(client)
+            request.tenant = client
+            return True
+
+    fallback = sanitize_schema_name(getattr(settings, 'STANDALONE_SCHEMA_NAME', 'club'))
     activate_public()
-    client = get_client_by_schema(schema)
+    client = get_client_by_schema(fallback)
     if not client or not client.is_active:
         return False
     activate_client(client)
